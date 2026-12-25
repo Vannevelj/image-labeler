@@ -95,26 +95,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Sort within the day by full datetime (sort_key is the 14-digit numeric string)
         group.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
 
-        let mut sequence: u32 = 1;
-
         for info in group.iter() {
             println!("Processing: {:?}", info.path);
             println!("  Found date: {}", info.date);
+
+            let time = if info.sort_key.len() >= 14 {
+                info.sort_key[8..14].to_string()
+            } else {
+                "000000".to_string()
+            };
 
             if let (Some(lat), Some(lon)) = (info.lat, info.lon) {
                 println!("  Found coordinates: {}, {}", lat, lon);
                 sleep(Duration::from_secs(1)).await;
                 match get_location(lat, lon).await {
                     Ok(location_response) => {
-                        rename_file(&info.path, Some(&location_response), &info.date, sequence)?;
-                        sequence += 1;
+                        rename_file(&info.path, Some(&location_response), &info.date, &time)?;
                     }
                     Err(e) => eprintln!("  Error getting location: {}", e),
                 }
             } else {
                 println!("  No GPS coordinates, renaming with date only.");
-                rename_file(&info.path, None, &info.date, sequence)?;
-                sequence += 1;
+                rename_file(&info.path, None, &info.date, &time)?;
             }
         }
     }
@@ -224,7 +226,7 @@ async fn get_location(lat: f64, lon: f64) -> Result<GeocodeResponse, Box<dyn std
     Ok(response)
 }
 
-fn rename_file(path: &Path, response: Option<&GeocodeResponse>, date: &str, sequence: u32) -> std::io::Result<()> {
+fn rename_file(path: &Path, response: Option<&GeocodeResponse>, date: &str, time: &str) -> std::io::Result<()> {
     let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
 
     let new_name = if let Some(response) = response {
@@ -257,15 +259,15 @@ fn rename_file(path: &Path, response: Option<&GeocodeResponse>, date: &str, sequ
         };
 
         let safe_location = location.chars()
-            .map(|c| if c.is_alphanumeric() || c == ' ' || c == ',' { c } else { '_' })
+            .map(|c| if c.is_alphanumeric() || c == ',' { c } else { ' ' })
             .collect::<String>()
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
 
-        format!("{}_{}_{}, {}.{}", date, sequence, country_code, safe_location, extension)
+        format!("{}_{}_{}, {}.{}", date, time, country_code, safe_location, extension)
     } else {
-        format!("{}_{}.{}", date, sequence, extension)
+        format!("{}_{}.{}", date, time, extension)
     };
     let new_path = path.with_file_name(new_name);
 
