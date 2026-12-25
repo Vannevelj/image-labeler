@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::time::{sleep, Duration};
 
 #[derive(Parser, Debug)]
@@ -71,54 +72,73 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         println!("Scanning: {:?}", path);
         match extract_metadata(&path) {
-            Some(info) => {
-                file_infos.push(info);
-            }
-            None => {
-                println!("  Missing GPS or Date metadata, skipping.");
-            }
+            Some(info) => file_infos.push(info),
+            None => println!("  Missing GPS or Date metadata, skipping."),
         }
     }
 
-    // Group files by date (yyyymmdd)
+    // Geocode each unique location once (deduplicated by ~100m grid)
+    let mut unique_coords: HashMap<(i64, i64), (f64, f64)> = HashMap::new();
+    for info in &file_infos {
+        if let (Some(lat), Some(lon)) = (info.lat, info.lon) {
+            unique_coords.entry(coord_key(lat, lon)).or_insert((lat, lon));
+        }
+    }
+
+    let mut geocode_map: HashMap<(i64, i64), GeocodeResponse> = HashMap::new();
+    for (key, (lat, lon)) in unique_coords {
+        println!("Geocoding ({:.4}, {:.4})", lat, lon);
+        sleep(Duration::from_secs(1)).await;
+        match get_location(lat, lon).await {
+            Ok(resp) => { geocode_map.insert(key, resp); }
+            Err(e) => eprintln!("  Error getting location: {}", e),
+        }
+    }
+
+    let geocode_cache = Arc::new(geocode_map);
+
+    // Group files by date, then rename each date group in parallel
     let mut by_date: HashMap<String, Vec<FileInfo>> = HashMap::new();
     for info in file_infos {
         by_date.entry(info.date.clone()).or_default().push(info);
     }
 
-    // Sort dates so we process them in chronological order
     let mut dates: Vec<String> = by_date.keys().cloned().collect();
     dates.sort();
 
+    let mut handles = Vec::new();
     for date in dates {
-        let group = by_date.get_mut(&date).unwrap();
-        // Sort within the day by full datetime (sort_key is the 14-digit numeric string)
+        let mut group = by_date.remove(&date).unwrap();
         group.sort_by(|a, b| a.sort_key.cmp(&b.sort_key));
+        let cache = Arc::clone(&geocode_cache);
 
-        for info in group.iter() {
-            println!("Processing: {:?}", info.path);
-            println!("  Found date: {}", info.date);
+        handles.push(tokio::task::spawn_blocking(move || {
+            for info in &group {
+                println!("Processing: {:?}", info.path);
+                println!("  Found date: {}", info.date);
 
-            let time = if info.sort_key.len() >= 14 {
-                info.sort_key[8..14].to_string()
-            } else {
-                "000000".to_string()
-            };
+                let time = if info.sort_key.len() >= 14 {
+                    info.sort_key[8..14].to_string()
+                } else {
+                    "000000".to_string()
+                };
 
-            if let (Some(lat), Some(lon)) = (info.lat, info.lon) {
-                println!("  Found coordinates: {}, {}", lat, lon);
-                sleep(Duration::from_secs(1)).await;
-                match get_location(lat, lon).await {
-                    Ok(location_response) => {
-                        rename_file(&info.path, Some(&location_response), &info.date, &time)?;
-                    }
-                    Err(e) => eprintln!("  Error getting location: {}", e),
+                let response = info.lat
+                    .zip(info.lon)
+                    .and_then(|(lat, lon)| cache.get(&coord_key(lat, lon)));
+
+                if info.lat.is_none() {
+                    println!("  No GPS coordinates, renaming with date only.");
                 }
-            } else {
-                println!("  No GPS coordinates, renaming with date only.");
-                rename_file(&info.path, None, &info.date, &time)?;
+
+                rename_file(&info.path, response, &info.date, &time)?;
             }
-        }
+            Ok::<(), std::io::Error>(())
+        }));
+    }
+
+    for handle in handles {
+        handle.await??;
     }
 
     println!("\nDone. Press Enter to exit...");
@@ -224,6 +244,10 @@ async fn get_location(lat: f64, lon: f64) -> Result<GeocodeResponse, Box<dyn std
         .await?;
 
     Ok(response)
+}
+
+fn coord_key(lat: f64, lon: f64) -> (i64, i64) {
+    ((lat * 1000.0).round() as i64, (lon * 1000.0).round() as i64)
 }
 
 fn rename_file(path: &Path, response: Option<&GeocodeResponse>, date: &str, time: &str) -> std::io::Result<()> {
